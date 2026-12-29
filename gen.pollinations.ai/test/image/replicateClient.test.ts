@@ -149,6 +149,77 @@ describe("runReplicatePrediction", () => {
         ]);
     });
 
+    describe("when a status read fails", () => {
+        const prediction = { id: "pred_read", status: "processing" };
+        const run = (...reads: (Response | Error)[]) => {
+            vi.useFakeTimers();
+            const calls = vi
+                .spyOn(globalThis, "fetch")
+                .mockResolvedValueOnce(Response.json(prediction));
+            for (const read of reads) {
+                if (read instanceof Error) calls.mockRejectedValueOnce(read);
+                else calls.mockResolvedValueOnce(read);
+            }
+            const result = runReplicatePrediction({ model: MODEL, input: {} });
+            const methods = () => calls.mock.calls.map(([, i]) => i?.method);
+            return { result, methods };
+        };
+
+        it.each([
+            ["HTTP 500", () => new Response("error", { status: 500 })],
+            ["HTTP 502", () => new Response("bad gateway", { status: 502 })],
+            ["a lost connection", () => new TypeError("fetch failed")],
+            ["a reply that is not JSON", () => new Response("<html>")],
+        ])("polls the same prediction again after %s", async (_, read) => {
+            const { result, methods } = run(
+                read(),
+                Response.json({
+                    ...prediction,
+                    status: "succeeded",
+                    output: "clip",
+                }),
+            );
+            await vi.advanceTimersByTimeAsync(10_000);
+            await expect(result).resolves.toMatchObject({ output: "clip" });
+            expect(methods()).toEqual(["POST", "GET", "GET"]);
+        });
+
+        it.each([401, 403, 404])("stops at once on HTTP %i", async (status) => {
+            const { result, methods } = run(new Response("no", { status }));
+            const rejected = expect(result).rejects.toMatchObject({
+                status: 502,
+                httpStatus: status,
+            });
+            await vi.advanceTimersByTimeAsync(5000);
+            await rejected;
+            expect(methods()).toEqual(["POST", "GET"]);
+        });
+
+        it("cancels and times out when reads fail until the deadline", async () => {
+            vi.useFakeTimers();
+            const calls = vi
+                .spyOn(globalThis, "fetch")
+                .mockImplementation(async (_, init) =>
+                    init?.method === "POST"
+                        ? Response.json(prediction)
+                        : new Response("bad gateway", { status: 502 }),
+                );
+            const rejected = expect(
+                runReplicatePrediction({ model: MODEL, input: {} }),
+            ).rejects.toMatchObject({ status: 504 });
+            await vi.advanceTimersByTimeAsync(60 * 60_000);
+            await rejected;
+            expect(
+                calls.mock.calls
+                    .filter(([, init]) => init?.method === "POST")
+                    .map(([url]) => url),
+            ).toEqual([
+                OFFICIAL_PREDICTION_URL,
+                "https://api.replicate.com/v1/predictions/pred_read/cancel",
+            ]);
+        });
+    });
+
     it("uses one deadline for Cancel-After and local polling", async () => {
         vi.useFakeTimers();
         const cancelUrl =

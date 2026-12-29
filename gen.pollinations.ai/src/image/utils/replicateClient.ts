@@ -28,6 +28,8 @@ export class ReplicateError extends Error {
      * thread it into UpstreamError.requestUrl so error tracking records an
      * upstream host even for network-level failures ("Network connection
      * lost"), which otherwise surface as bare TypeErrors with no context.
+     * `status` is what callers see; `httpStatus` is Replicate's own, unset
+     * when no readable response arrived.
      */
     constructor(
         message: string,
@@ -35,6 +37,7 @@ export class ReplicateError extends Error {
         readonly url?: string,
         readonly responseBody?: string,
         readonly retryAfter?: string,
+        readonly httpStatus?: number,
     ) {
         super(message);
         this.name = "ReplicateError";
@@ -200,14 +203,14 @@ export async function runReplicatePrediction<TInput, TOutput>(
                 },
             );
         } catch (error) {
+            if (!(error instanceof ReplicateError)) throw error;
+            // An outage or unreadable reply says nothing about the prediction,
+            // which still runs. Skip this poll, as in falClient.ts.
+            if (error.status === 502 && (error.httpStatus ?? 502) >= 500)
+                continue;
             // A poll throttle leaves the submitted prediction running. Wait for
             // that same ID within its deadline and never repeat the create POST.
-            if (
-                !(error instanceof ReplicateError) ||
-                error.status !== 429 ||
-                !error.retryAfter
-            )
-                throw error;
+            if (error.status !== 429 || !error.retryAfter) throw error;
             const seconds = Number(error.retryAfter);
             const delay = Number.isNaN(seconds)
                 ? Date.parse(error.retryAfter) - Date.now()
@@ -346,6 +349,7 @@ async function replicateFetch<T>(
             response.status === 429
                 ? replicateRetryAfter(response.headers.get("retry-after"), text)
                 : undefined,
+            response.status,
         );
     }
     try {
